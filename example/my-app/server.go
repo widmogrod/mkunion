@@ -89,6 +89,11 @@ type GenerateImage struct {
 var cpuprofile = flag.String("cpuprofile", "", "write cpu profile to `file`")
 var memprofile = flag.String("memprofile", "", "write memory profile to `file`")
 
+var listenAddr = flag.String("addr", ":8080", "address to listen on")
+var tlsCert = flag.String("tls-cert", "", "path to TLS certificate (PEM); required unless -insecure-dev-http")
+var tlsKey = flag.String("tls-key", "", "path to TLS private key (PEM); required unless -insecure-dev-http")
+var insecureDevHTTP = flag.Bool("insecure-dev-http", false, "development only: allow plain HTTP when -addr is a loopback address, e.g. 127.0.0.1:8080")
+
 func main() {
 	flag.Parse()
 	log.SetLevel(log.DebugLevel)
@@ -100,6 +105,11 @@ func main() {
 	defer cancel()
 
 	a := newApp(openai.NewClient(os.Getenv("OPENAI_API_KEY")))
+
+	a.callbackSecret = []byte(os.Getenv("CALLBACK_WEBHOOK_SECRET"))
+	if len(a.callbackSecret) == 0 {
+		log.Warn("CALLBACK_WEBHOOK_SECRET is not set: /callback will reject all requests")
+	}
 
 	e := echo.New()
 	e.Use(middleware.CORSWithConfig(middleware.CORSConfig{
@@ -120,7 +130,12 @@ func main() {
 		}
 	}()
 
-	if err := e.Start(":8080"); err != nil {
+	srv, err := newHTTPServer(e, *listenAddr, *tlsCert, *tlsKey, *insecureDevHTTP)
+	if err != nil {
+		log.Fatalf("failed to configure server: %v", err)
+	}
+
+	if err := e.StartServer(srv); err != nil {
 		if err == http.ErrServerClosed {
 			log.Infof("server closed")
 		} else {

@@ -1,14 +1,19 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"math/rand"
 	"net/http"
+	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/labstack/echo/v4"
+	"github.com/labstack/echo/v4/middleware"
 	"github.com/sashabaranov/go-openai"
 	log "github.com/sirupsen/logrus"
 	"github.com/widmogrod/mkunion/x/machine"
@@ -32,6 +37,10 @@ type app struct {
 	flowsRepo  *typedful.TypedRepoWithAggregator[workflow.Flow, any]
 	di         *workflow.DI
 	srv        *Service[workflow.Dependency, workflow.Command, workflow.State]
+
+	// callbackSecret is the shared secret used to verify HMAC-SHA256 signatures
+	// of /callback webhook payloads. When empty, /callback rejects every request.
+	callbackSecret []byte
 }
 
 func newApp(oaic *openai.Client) *app {
@@ -105,7 +114,51 @@ func commandToWhere(cmd workflow.Command) (*predicate.WherePredicates, bool) {
 	return nil, false
 }
 
+const (
+	// maxRequestBodySize caps every request body read by this server.
+	maxRequestBodySize = "1M"
+	// maxUserMessageLength caps the free-text chat message (in runes).
+	maxUserMessageLength = 4000
+)
+
+// validateUserMessage applies server-side validation to the free-text chat
+// message before it is forwarded to OpenAI: non-empty, bounded length,
+// valid UTF-8 and no control characters (other than common whitespace).
+func validateUserMessage(msg string) error {
+	if strings.TrimSpace(msg) == "" {
+		return echo.NewHTTPError(http.StatusBadRequest, "message must not be empty")
+	}
+	if !utf8.ValidString(msg) {
+		return echo.NewHTTPError(http.StatusBadRequest, "message must be valid UTF-8")
+	}
+	if utf8.RuneCountInString(msg) > maxUserMessageLength {
+		return echo.NewHTTPError(http.StatusBadRequest, fmt.Sprintf("message exceeds %d characters", maxUserMessageLength))
+	}
+	for _, r := range msg {
+		if unicode.IsControl(r) && r != '\n' && r != '\r' && r != '\t' {
+			return echo.NewHTTPError(http.StatusBadRequest, "message contains control characters")
+		}
+	}
+	return nil
+}
+
+// parseQueryBody decodes an optional query body. An empty body means "no
+// filter"; a non-empty body that cannot be parsed is rejected rather than
+// silently widened to an empty (match-everything) query.
+func parseQueryBody[Q any](data []byte) (Q, error) {
+	var zero Q
+	if len(bytes.TrimSpace(data)) == 0 {
+		return zero, nil
+	}
+	query, err := shared.JSONUnmarshal[Q](data)
+	if err != nil {
+		return zero, echo.NewHTTPError(http.StatusBadRequest, "invalid query body")
+	}
+	return query, nil
+}
+
 func (a *app) registerRoutes(e *echo.Echo) {
+	e.Use(middleware.BodyLimit(maxRequestBodySize))
 	e.POST("/message", TypedJSONRequest(a.handleMessage))
 	e.POST("/func", a.handleFunc)
 	e.POST("/flow", TypedJSONRequest(a.handleFlowCreate))
@@ -117,7 +170,7 @@ func (a *app) registerRoutes(e *echo.Echo) {
 	e.POST("/", TypedJSONRequest(a.handleCommand))
 	e.POST("/workflow-to-str", a.handleWorkflowToStr)
 	e.GET("/workflow-to-str-from-run/:id", a.handleWorkflowToStrFromRun)
-	e.POST("/callback", TypedJSONRequest(a.handleCallback))
+	e.POST("/callback", TypedJSONRequest(a.handleCallback), requireCallbackSignature(a.callbackSecret))
 }
 
 func chatTools() []openai.Tool {
@@ -161,10 +214,18 @@ func (a *app) handleMessage(ctx context.Context, x ChatCMD) (ChatResult, error) 
 	model := openai.GPT3Dot5Turbo1106
 	tools := chatTools()
 
+	userMsg, ok := x.(*UserMessage)
+	if !ok || userMsg == nil {
+		return nil, echo.NewHTTPError(http.StatusBadRequest, "expected user message")
+	}
+	if err := validateUserMessage(userMsg.Message); err != nil {
+		return nil, err
+	}
+
 	var history []openai.ChatCompletionMessage
 	history = append(history, openai.ChatCompletionMessage{
 		Role:    openai.ChatMessageRoleUser,
-		Content: x.(*UserMessage).Message,
+		Content: userMsg.Message,
 	})
 
 	result, err := a.oaic.CreateChatCompletion(ctx, openai.ChatCompletionRequest{
@@ -321,10 +382,10 @@ func (a *app) handleFlowsList(c echo.Context) error {
 		return err
 	}
 
-	query, err := shared.JSONUnmarshal[schemaless.FindingRecords[schemaless.Record[workflow.Flow]]](data)
+	query, err := parseQueryBody[schemaless.FindingRecords[schemaless.Record[workflow.Flow]]](data)
 	if err != nil {
 		log.Warnf("failed to parse query: %v", err)
-		query = schemaless.FindingRecords[schemaless.Record[workflow.Flow]]{}
+		return err
 	}
 
 	query.RecordType = "flow"
@@ -373,10 +434,10 @@ func (a *app) handleStatesList(c echo.Context) error {
 		return err
 	}
 
-	query, err := shared.JSONUnmarshal[schemaless.FindingRecords[schemaless.Record[workflow.State]]](data)
+	query, err := parseQueryBody[schemaless.FindingRecords[schemaless.Record[workflow.State]]](data)
 	if err != nil {
 		log.Warnf("failed to parse query: %v", err)
-		query = schemaless.FindingRecords[schemaless.Record[workflow.State]]{}
+		return err
 	}
 
 	query.RecordType = "process"
