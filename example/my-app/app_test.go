@@ -103,8 +103,14 @@ func TestFlowsList(t *testing.T) {
 		assert.Contains(t, rec.Body.String(), "hello_world_flow")
 	})
 
-	t.Run("unparsable query falls back to listing everything", func(t *testing.T) {
+	t.Run("unparsable query is rejected, not widened to list everything", func(t *testing.T) {
 		rec := doRequest(e, http.MethodPost, "/flows", []byte(`not-json`))
+		assert.Equal(t, http.StatusBadRequest, rec.Code)
+		assert.NotContains(t, rec.Body.String(), "hello_world_flow")
+	})
+
+	t.Run("empty body still lists everything", func(t *testing.T) {
+		rec := doRequest(e, http.MethodPost, "/flows", nil)
 		assert.Equal(t, http.StatusOK, rec.Code)
 		assert.Contains(t, rec.Body.String(), "hello_world_flow")
 	})
@@ -164,7 +170,7 @@ func findAllStates() schemaless.FindingRecords[schemaless.Record[workflow.State]
 }
 
 func TestCallbackEdgeCases(t *testing.T) {
-	_, e := newTestServer(t, nil)
+	_, e := newTestServerWithCallbackSecret(t, nil)
 
 	t.Run("non-callback command is rejected", func(t *testing.T) {
 		cmd, err := shared.JSONMarshal[workflow.Command](&workflow.Run{
@@ -173,7 +179,7 @@ func TestCallbackEdgeCases(t *testing.T) {
 		})
 		require.NoError(t, err)
 
-		rec := doRequest(e, http.MethodPost, "/callback", cmd)
+		rec := doSignedCallback(e, cmd)
 		assert.Equal(t, http.StatusInternalServerError, rec.Code)
 	})
 
@@ -184,7 +190,7 @@ func TestCallbackEdgeCases(t *testing.T) {
 		})
 		require.NoError(t, err)
 
-		rec := doRequest(e, http.MethodPost, "/callback", cmd)
+		rec := doSignedCallback(e, cmd)
 		assert.Equal(t, http.StatusInternalServerError, rec.Code)
 	})
 }

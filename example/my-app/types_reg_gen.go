@@ -2,6 +2,7 @@
 package main
 
 import (
+	"github.com/labstack/echo/v4"
 	"github.com/sashabaranov/go-openai"
 	"github.com/widmogrod/mkunion/x/machine"
 	"github.com/widmogrod/mkunion/x/shared"
